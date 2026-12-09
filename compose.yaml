@@ -1,0 +1,25 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18391:8000"
+    volumes:
+      - app_data:/data
+    environment:
+      - CDQ_DB_PATH=/data/cdq_steam.db
+      - PYTHONPATH=/app/src
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  app_data:

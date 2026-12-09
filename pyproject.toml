@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdq-steam-accum"
+version = "0.1.0"
+description = "CDQ waste-heat steam yield batch-invariant gradient accumulation engine (Python 3.11 stdlib)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]

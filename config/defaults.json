@@ -1,0 +1,20 @@
+{
+  "policy_version": "cdq-pol-v1",
+  "feature_names": [
+    "red_coke_temp_c",
+    "circ_gas_flow_knm3h",
+    "outlet_gas_temp_c",
+    "inlet_gas_temp_c",
+    "coke_flow_tph"
+  ],
+  "feature_means": [995.0, 200.0, 880.0, 140.0, 150.0],
+  "feature_scales": [25.0, 20.0, 30.0, 8.0, 15.0],
+  "huber_delta": 0.15,
+  "base_lr": 0.08,
+  "lr_decay": 0.05,
+  "max_grad_norm": 1.5,
+  "min_active_ratio": 0.25,
+  "max_shift_divergence": 4.0,
+  "chamber_spike_threshold": 0.45,
+  "sentinel_values": [-999.0, -9999.0, 9999.0]
+}
