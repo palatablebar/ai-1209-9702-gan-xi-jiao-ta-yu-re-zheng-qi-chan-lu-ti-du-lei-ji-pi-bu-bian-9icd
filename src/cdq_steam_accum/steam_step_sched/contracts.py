@@ -26,3 +26,28 @@ class StepProposal:
     applied_lr: float
     active_count: int
     weight_sum: float
+
+
+@dataclass(frozen=True)
+class ChamberOffsetProposal:
+    """Deterministic per-chamber bias-offset update (own data or neighbor-borrowed)."""
+
+    chamber_id: str
+    action: str  # "own" | "borrow"
+    prev_offset: float
+    next_offset: float
+    active_count: int
+    weight_sum: float
+    applied_lr: float
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize the chamber offset update for JSON payloads."""
+        return {
+            "chamber_id": self.chamber_id,
+            "action": self.action,
+            "prev_offset": self.prev_offset,
+            "next_offset": self.next_offset,
+            "active_count": self.active_count,
+            "weight_sum": self.weight_sum,
+            "applied_lr": self.applied_lr,
+        }

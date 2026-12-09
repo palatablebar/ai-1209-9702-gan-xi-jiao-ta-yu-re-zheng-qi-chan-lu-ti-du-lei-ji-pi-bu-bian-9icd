@@ -68,3 +68,4 @@ class ReducedGradient:
     active_count: int
     shift_summaries: dict[str, ChamberSummary] = field(default_factory=dict)
     chamber_summaries: dict[str, ChamberSummary] = field(default_factory=dict)
+    chamber_accumulators: dict[str, CompensatedAccumulator] = field(default_factory=dict)

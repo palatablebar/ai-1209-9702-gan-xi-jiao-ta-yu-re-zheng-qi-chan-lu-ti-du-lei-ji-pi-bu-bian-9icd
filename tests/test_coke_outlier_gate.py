@@ -118,5 +118,7 @@ class TestCokeOutlierGate(unittest.TestCase):
         red = self.reducer.reduce_batch(cln, self.policy, self.weights, self.bias)
         prop = self.scheduler.compute_step(red, self.policy, self.weights, self.bias, 0)
         decision = self.gate.evaluate(cln, red, prop, self.policy, self.weights, self.bias, 0)
-        self.assertEqual(decision.action, "SKIP_EMPTY")
+        self.assertEqual(decision.action, "DEFERRED")
         self.assertEqual(len(decision.quarantined_chambers), 3)
+        self.assertEqual(decision.deferred_chambers, ("CDQ-1", "CDQ-2", "CDQ-3"))
+        self.assertIsNone(decision.final_proposal)

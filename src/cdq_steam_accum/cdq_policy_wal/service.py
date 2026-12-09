@@ -12,6 +12,7 @@ from typing import Any
 from cdq_steam_accum.cdq_policy_wal.contracts import (
     AuditRecord,
     BatchReceipt,
+    ChamberState,
     CheckpointState,
     IdempotencyConflictError,
     OptimisticLockError,
@@ -32,6 +33,9 @@ FALLBACK_DEFAULTS: dict[str, Any] = {
     "max_shift_divergence": 4.0,
     "chamber_spike_threshold": 0.45,
     "sentinel_values": [-999.0, -9999.0, 9999.0],
+    "chamber_min_samples": 4,
+    "neighbor_borrow_strength": 4.0,
+    "neighbor_divergence_threshold": 0.12,
 }
 
 
@@ -64,6 +68,13 @@ def compute_policy_checksum(params: dict[str, Any]) -> str:
         "max_shift_divergence": float(params["max_shift_divergence"]),
         "chamber_spike_threshold": float(params["chamber_spike_threshold"]),
         "sentinel_values": [float(v) for v in params["sentinel_values"]],
+        "chamber_min_samples": int(params.get("chamber_min_samples", FALLBACK_DEFAULTS["chamber_min_samples"])),
+        "neighbor_borrow_strength": float(
+            params.get("neighbor_borrow_strength", FALLBACK_DEFAULTS["neighbor_borrow_strength"])
+        ),
+        "neighbor_divergence_threshold": float(
+            params.get("neighbor_divergence_threshold", FALLBACK_DEFAULTS["neighbor_divergence_threshold"])
+        ),
     }
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
@@ -110,6 +121,8 @@ class CdqPolicyWalStore:
                 bias REAL NOT NULL,
                 lock_version INTEGER NOT NULL,
                 is_isolated INTEGER NOT NULL DEFAULT 0,
+                chambers_json TEXT NOT NULL DEFAULT '{}',
+                deferred_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS batch_commits (
@@ -123,6 +136,8 @@ class CdqPolicyWalStore:
                 mean_loss REAL NOT NULL,
                 quarantined_json TEXT NOT NULL,
                 pre_ckpt_id INTEGER NOT NULL,
+                deferred_json TEXT NOT NULL DEFAULT '[]',
+                result_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS audit_events (
@@ -135,7 +150,17 @@ class CdqPolicyWalStore:
             );
             """
         )
+        self._ensure_column("model_checkpoints", "chambers_json", "chambers_json TEXT NOT NULL DEFAULT '{}'")
+        self._ensure_column("model_checkpoints", "deferred_json", "deferred_json TEXT NOT NULL DEFAULT '[]'")
+        self._ensure_column("batch_commits", "deferred_json", "deferred_json TEXT NOT NULL DEFAULT '[]'")
+        self._ensure_column("batch_commits", "result_json", "result_json TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
+
+    def _ensure_column(self, table: str, column: str, ddl: str) -> None:
+        """Add a column to an existing table when upgrading an older database file."""
+        existing = {str(row[1]) for row in self._conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
 
     def ensure_seeded(self, config_path: str | Path | None = None) -> PolicySnapshot:
         """Seed the initial policy and baseline checkpoint if the store is empty."""
@@ -154,8 +179,8 @@ class CdqPolicyWalStore:
                 (version, 1, checksum, json.dumps(params, sort_keys=True), now),
             )
             self._conn.execute(
-                "INSERT INTO model_checkpoints (policy_version, step_index, weights_json, bias, lock_version, is_isolated, created_at) "
-                "VALUES (?, 0, ?, 0.54, 1, 0, ?)",
+                "INSERT INTO model_checkpoints (policy_version, step_index, weights_json, bias, lock_version, is_isolated, chambers_json, deferred_json, created_at) "
+                "VALUES (?, 0, ?, 0.54, 1, 0, '{}', '[]', ?)",
                 (version, json.dumps([0.0] * dim), now),
             )
             self._insert_audit("POLICY_SEEDED", version, "", {"checksum": checksum})
@@ -186,6 +211,13 @@ class CdqPolicyWalStore:
             chamber_spike_threshold=float(params["chamber_spike_threshold"]),
             sentinel_values=tuple(float(x) for x in params["sentinel_values"]),
             is_active=bool(row["is_active"]),
+            chamber_min_samples=int(params.get("chamber_min_samples", FALLBACK_DEFAULTS["chamber_min_samples"])),
+            neighbor_borrow_strength=float(
+                params.get("neighbor_borrow_strength", FALLBACK_DEFAULTS["neighbor_borrow_strength"])
+            ),
+            neighbor_divergence_threshold=float(
+                params.get("neighbor_divergence_threshold", FALLBACK_DEFAULTS["neighbor_divergence_threshold"])
+            ),
         )
 
     def get_active_policy(self) -> PolicySnapshot:
@@ -202,6 +234,21 @@ class CdqPolicyWalStore:
             raise PolicyNotFoundError(f"Policy version '{version}' not found.")
         return self._row_to_policy(row)
 
+    @staticmethod
+    def _parse_chambers(raw_json: str) -> dict[str, ChamberState]:
+        """Decode the per-chamber state map stored on a checkpoint row."""
+        try:
+            raw = json.loads(raw_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(cid): ChamberState.from_dict(str(cid), state)
+            for cid, state in raw.items()
+            if isinstance(state, dict)
+        }
+
     def get_checkpoint(self, policy_version: str | None = None) -> CheckpointState:
         """Return the latest non-isolated checkpoint for the active or given policy version."""
         target = policy_version or self.get_active_policy().version
@@ -212,6 +259,7 @@ class CdqPolicyWalStore:
         ).fetchone()
         if row is None:
             raise PolicyNotFoundError(f"No valid checkpoint for policy '{target}'.")
+        deferred_raw = json.loads(row["deferred_json"] or "[]")
         return CheckpointState(
             ckpt_id=int(row["ckpt_id"]),
             policy_version=str(row["policy_version"]),
@@ -219,6 +267,8 @@ class CdqPolicyWalStore:
             weights=tuple(float(x) for x in json.loads(row["weights_json"])),
             bias=float(row["bias"]),
             lock_version=int(row["lock_version"]),
+            chambers=self._parse_chambers(row["chambers_json"]),
+            deferred_chambers=tuple(sorted(str(c) for c in deferred_raw)),
         )
 
     def publish_policy(
@@ -245,6 +295,12 @@ class CdqPolicyWalStore:
         init_weights = list(cur_ckpt.weights) if carry_weights else [0.0] * len(merged["feature_means"])
         init_bias = cur_ckpt.bias if carry_weights else 0.54
         init_step = cur_ckpt.step_index if carry_weights else 0
+        init_chambers = (
+            json.dumps({cid: st.to_dict() for cid, st in sorted(cur_ckpt.chambers.items())}, sort_keys=True)
+            if carry_weights
+            else "{}"
+        )
+        init_deferred = json.dumps(list(cur_ckpt.deferred_chambers)) if carry_weights else "[]"
         with self._conn:
             self._conn.execute("UPDATE policies SET is_active = 0 WHERE is_active = 1")
             self._conn.execute(
@@ -253,9 +309,9 @@ class CdqPolicyWalStore:
                 (new_version, expected_lock_version + 1, checksum, json.dumps(merged, sort_keys=True), now),
             )
             self._conn.execute(
-                "INSERT INTO model_checkpoints (policy_version, step_index, weights_json, bias, lock_version, is_isolated, created_at) "
-                "VALUES (?, ?, ?, ?, 1, 0, ?)",
-                (new_version, init_step, json.dumps(init_weights), init_bias, now),
+                "INSERT INTO model_checkpoints (policy_version, step_index, weights_json, bias, lock_version, is_isolated, chambers_json, deferred_json, created_at) "
+                "VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?)",
+                (new_version, init_step, json.dumps(init_weights), init_bias, init_chambers, init_deferred, now),
             )
             self._insert_audit(
                 "POLICY_PUBLISHED",
@@ -264,6 +320,56 @@ class CdqPolicyWalStore:
                 {"from_version": active.version, "checksum": checksum},
             )
         return self.get_active_policy()
+
+    def _select_existing_commit(self, batch_id: str, idempotency_key: str) -> sqlite3.Row | None:
+        """Locate a prior commit row by batch_id or live idempotency key."""
+        return self._conn.execute(
+            "SELECT * FROM batch_commits WHERE batch_id = ? OR (idempotency_key = ? AND status NOT IN ('RETRACTED', 'ROLLED_BACK_ISOLATED'))",
+            (batch_id, idempotency_key),
+        ).fetchone()
+
+    @staticmethod
+    def _row_to_receipt(row: sqlite3.Row, idempotent_replay: bool) -> BatchReceipt:
+        return BatchReceipt(
+            batch_id=str(row["batch_id"]),
+            idempotency_key=str(row["idempotency_key"]),
+            payload_hash=str(row["payload_hash"]),
+            policy_version=str(row["policy_version"]),
+            status=str(row["status"]),
+            step_index=int(row["step_index"]),
+            active_count=int(row["active_count"]),
+            mean_loss=float(row["mean_loss"]),
+            quarantined_chambers=tuple(json.loads(row["quarantined_json"])),
+            idempotent_replay=idempotent_replay,
+            deferred_chambers=tuple(sorted(str(c) for c in json.loads(row["deferred_json"] or "[]"))),
+        )
+
+    def find_committed_result(
+        self,
+        batch_id: str,
+        idempotency_key: str,
+        payload_hash: str,
+    ) -> dict[str, Any] | None:
+        """Return the stored commit response for an idempotent replay, or None.
+
+        Raises IdempotencyConflictError when the same batch/key arrives with a
+        different payload digest.
+        """
+        existing = self._select_existing_commit(batch_id, idempotency_key)
+        if existing is None:
+            return None
+        if str(existing["payload_hash"]) != payload_hash:
+            raise IdempotencyConflictError(
+                f"Batch '{batch_id}' / key '{idempotency_key}' replayed with mismatched payload hash."
+            )
+        raw_result = str(existing["result_json"] or "")
+        if not raw_result:
+            return None
+        result = json.loads(raw_result)
+        if not isinstance(result, dict):
+            return None
+        result["idempotent_replay"] = True
+        return result
 
     def commit_batch(
         self,
@@ -279,29 +385,19 @@ class CdqPolicyWalStore:
         active_count: int,
         mean_loss: float,
         quarantined_chambers: tuple[str, ...],
+        *,
+        chambers_state: dict[str, ChamberState] | None = None,
+        deferred_chambers: tuple[str, ...] = (),
+        result_payload: str = "",
     ) -> BatchReceipt:
         """Atomically persist batch commit and updated checkpoint with idempotency and lock checks."""
-        existing = self._conn.execute(
-            "SELECT * FROM batch_commits WHERE batch_id = ? OR (idempotency_key = ? AND status NOT IN ('RETRACTED', 'ROLLED_BACK_ISOLATED'))",
-            (batch_id, idempotency_key),
-        ).fetchone()
+        existing = self._select_existing_commit(batch_id, idempotency_key)
         if existing is not None:
             if str(existing["payload_hash"]) != payload_hash:
                 raise IdempotencyConflictError(
                     f"Batch '{batch_id}' / key '{idempotency_key}' replayed with mismatched payload hash."
                 )
-            return BatchReceipt(
-                batch_id=str(existing["batch_id"]),
-                idempotency_key=str(existing["idempotency_key"]),
-                payload_hash=str(existing["payload_hash"]),
-                policy_version=str(existing["policy_version"]),
-                status=str(existing["status"]),
-                step_index=int(existing["step_index"]),
-                active_count=int(existing["active_count"]),
-                mean_loss=float(existing["mean_loss"]),
-                quarantined_chambers=tuple(json.loads(existing["quarantined_json"])),
-                idempotent_replay=True,
-            )
+            return self._row_to_receipt(existing, idempotent_replay=True)
 
         active = self.get_active_policy()
         if policy_version != active.version:
@@ -314,45 +410,67 @@ class CdqPolicyWalStore:
                 f"Checkpoint lock mismatch: expected {expected_ckpt_lock}, actual {cur_ckpt.lock_version}."
             )
 
+        chambers = chambers_state if chambers_state is not None else cur_ckpt.chambers
+        chambers_json = json.dumps(
+            {cid: st.to_dict() for cid, st in sorted(chambers.items())}, sort_keys=True
+        )
+        deferred_sorted = tuple(sorted(str(c) for c in deferred_chambers))
+        deferred_json = json.dumps(list(deferred_sorted))
         now = _utc_now()
-        with self._conn:
-            if status in {"COMMITTED", "QUARANTINE_PARTIAL"}:
+        try:
+            with self._conn:
+                if status in {"COMMITTED", "QUARANTINE_PARTIAL", "DEFERRED"}:
+                    self._conn.execute(
+                        "INSERT INTO model_checkpoints (policy_version, step_index, weights_json, bias, lock_version, is_isolated, chambers_json, deferred_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                        (
+                            active.version,
+                            new_step_index,
+                            json.dumps([float(w) for w in new_weights]),
+                            float(new_bias),
+                            cur_ckpt.lock_version + 1,
+                            chambers_json,
+                            deferred_json,
+                            now,
+                        ),
+                    )
                 self._conn.execute(
-                    "INSERT INTO model_checkpoints (policy_version, step_index, weights_json, bias, lock_version, is_isolated, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, 0, ?)",
+                    "INSERT INTO batch_commits "
+                    "(batch_id, idempotency_key, payload_hash, policy_version, status, step_index, active_count, mean_loss, quarantined_json, pre_ckpt_id, deferred_json, result_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
+                        batch_id,
+                        idempotency_key,
+                        payload_hash,
                         active.version,
+                        status,
                         new_step_index,
-                        json.dumps([float(w) for w in new_weights]),
-                        float(new_bias),
-                        cur_ckpt.lock_version + 1,
+                        active_count,
+                        mean_loss,
+                        json.dumps(list(quarantined_chambers)),
+                        cur_ckpt.ckpt_id,
+                        deferred_json,
+                        result_payload,
                         now,
                     ),
                 )
-            self._conn.execute(
-                "INSERT INTO batch_commits "
-                "(batch_id, idempotency_key, payload_hash, policy_version, status, step_index, active_count, mean_loss, quarantined_json, pre_ckpt_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    batch_id,
-                    idempotency_key,
-                    payload_hash,
+                self._insert_audit(
+                    "BATCH_COMMITTED",
                     active.version,
-                    status,
-                    new_step_index,
-                    active_count,
-                    mean_loss,
-                    json.dumps(list(quarantined_chambers)),
-                    cur_ckpt.ckpt_id,
-                    now,
-                ),
-            )
-            self._insert_audit(
-                "BATCH_COMMITTED",
-                active.version,
-                batch_id,
-                {"status": status, "step_index": new_step_index, "quarantined": list(quarantined_chambers)},
-            )
+                    batch_id,
+                    {
+                        "status": status,
+                        "step_index": new_step_index,
+                        "quarantined": list(quarantined_chambers),
+                        "deferred": list(deferred_sorted),
+                    },
+                )
+        except sqlite3.IntegrityError:
+            # A concurrent commit of the same batch won the race; replay its receipt.
+            raced = self._select_existing_commit(batch_id, idempotency_key)
+            if raced is not None and str(raced["payload_hash"]) == payload_hash:
+                return self._row_to_receipt(raced, idempotent_replay=True)
+            raise
 
         return BatchReceipt(
             batch_id=batch_id,
@@ -365,6 +483,7 @@ class CdqPolicyWalStore:
             mean_loss=mean_loss,
             quarantined_chambers=quarantined_chambers,
             idempotent_replay=False,
+            deferred_chambers=deferred_sorted,
         )
 
     def rollback_policy(
@@ -388,7 +507,7 @@ class CdqPolicyWalStore:
         with self._conn:
             isolated_batches = self._conn.execute(
                 "UPDATE batch_commits SET status = 'ROLLED_BACK_ISOLATED' "
-                "WHERE policy_version != ? AND status IN ('COMMITTED', 'QUARANTINE_PARTIAL')",
+                "WHERE policy_version != ? AND status IN ('COMMITTED', 'QUARANTINE_PARTIAL', 'DEFERRED')",
                 (target_version,),
             ).rowcount
             self._conn.execute(
@@ -453,6 +572,7 @@ class CdqPolicyWalStore:
                 "active_count": r["active_count"],
                 "mean_loss": r["mean_loss"],
                 "quarantined_chambers": json.loads(r["quarantined_json"]),
+                "deferred_chambers": sorted(str(c) for c in json.loads(r["deferred_json"] or "[]")),
                 "created_at": r["created_at"],
             }
             for r in rows

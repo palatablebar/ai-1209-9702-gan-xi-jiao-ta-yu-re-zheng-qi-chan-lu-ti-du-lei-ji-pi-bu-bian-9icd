@@ -3,6 +3,7 @@
 from cdq_steam_accum.cdq_policy_wal.contracts import (
     AuditRecord,
     BatchReceipt,
+    ChamberState,
     CheckpointState,
     IdempotencyConflictError,
     OptimisticLockError,
@@ -20,6 +21,7 @@ __all__ = [
     "AuditRecord",
     "BatchReceipt",
     "CdqPolicyWalStore",
+    "ChamberState",
     "CheckpointState",
     "IdempotencyConflictError",
     "OptimisticLockError",

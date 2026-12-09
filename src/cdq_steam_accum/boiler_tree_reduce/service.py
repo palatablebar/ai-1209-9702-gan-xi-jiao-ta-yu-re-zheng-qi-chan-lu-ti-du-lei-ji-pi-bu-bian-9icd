@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from cdq_steam_accum.boiler_tree_reduce.contracts import (
     ChamberSummary,
@@ -112,9 +112,10 @@ class BoilerTreeReducer:
         weights: tuple[float, ...],
         bias: float,
         huber_delta: float,
+        chamber_offset: float = 0.0,
     ) -> SampleGradient:
         """Compute Huber loss and weighted gradient contribution for one active sample."""
-        pred = bias
+        pred = bias + chamber_offset
         for w_k, x_k in zip(weights, sample.scaled_features):
             pred += w_k * x_k
         residual = pred - sample.target_steam
@@ -169,6 +170,7 @@ class BoilerTreeReducer:
         weights: tuple[float, ...],
         bias: float,
         exclude_chambers: set[str] | frozenset[str] = frozenset(),
+        chamber_offsets: Mapping[str, float] | None = None,
     ) -> ReducedGradient:
         """Reduce a CleanedBatch into a canonical, order-invariant ReducedGradient."""
         if batch.policy_version != policy.version or batch.policy_checksum != policy.checksum:
@@ -178,6 +180,7 @@ class BoilerTreeReducer:
             )
 
         dim = len(weights)
+        offsets = chamber_offsets or {}
         active_samples = [
             s
             for s in batch.samples
@@ -186,7 +189,9 @@ class BoilerTreeReducer:
         active_samples.sort(key=lambda s: s.canonical_key())
 
         per_sample = [
-            self.sample_gradient(sample, weights, bias, policy.huber_delta)
+            self.sample_gradient(
+                sample, weights, bias, policy.huber_delta, offsets.get(sample.chamber_id, 0.0)
+            )
             for sample in active_samples
         ]
         leaves = [
@@ -204,12 +209,19 @@ class BoilerTreeReducer:
             for sg in per_sample
         ]
         acc = _pairwise_tree_acc(leaves, dim)
+        chamber_leaves: dict[str, list[CompensatedAccumulator]] = {}
+        for sg, leaf in zip(per_sample, leaves):
+            chamber_leaves.setdefault(sg.chamber_id, []).append(leaf)
+        chamber_accs = {
+            cid: _pairwise_tree_acc(group, dim) for cid, group in sorted(chamber_leaves.items())
+        }
         return self._finalize_reduction(
             batch_id=batch.batch_id,
             policy=policy,
             acc=acc,
             shift_summaries=self._build_summaries(per_sample, "shift_id"),
             chamber_summaries=self._build_summaries(per_sample, "chamber_id"),
+            chamber_accumulators=chamber_accs,
         )
 
     @staticmethod
@@ -249,12 +261,20 @@ class BoilerTreeReducer:
         acc = _pairwise_tree_acc([p.accumulator for p in ordered], dim)
         shift_map = self._merge_summary_maps([p.shift_summaries for p in ordered])
         chamber_map = self._merge_summary_maps([p.chamber_summaries for p in ordered])
+        chamber_keys = sorted({k for p in ordered for k in p.chamber_accumulators})
+        chamber_accs = {
+            key: _pairwise_tree_acc(
+                [p.chamber_accumulators[key] for p in ordered if key in p.chamber_accumulators], dim
+            )
+            for key in chamber_keys
+        }
         return self._finalize_reduction(
             batch_id=batch_id,
             policy=policy,
             acc=acc,
             shift_summaries=shift_map,
             chamber_summaries=chamber_map,
+            chamber_accumulators=chamber_accs,
         )
 
     @staticmethod
@@ -264,6 +284,7 @@ class BoilerTreeReducer:
         acc: CompensatedAccumulator,
         shift_summaries: dict[str, ChamberSummary],
         chamber_summaries: dict[str, ChamberSummary],
+        chamber_accumulators: dict[str, CompensatedAccumulator] | None = None,
     ) -> ReducedGradient:
         grad_w_sum = tuple(
             dd_finalize(hi, lo) for hi, lo in zip(acc.grad_w_hi, acc.grad_w_lo)
@@ -280,4 +301,5 @@ class BoilerTreeReducer:
             active_count=acc.active_count,
             shift_summaries=shift_summaries,
             chamber_summaries=chamber_summaries,
+            chamber_accumulators=chamber_accumulators or {},
         )

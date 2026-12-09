@@ -16,5 +16,8 @@
   "min_active_ratio": 0.25,
   "max_shift_divergence": 4.0,
   "chamber_spike_threshold": 0.45,
-  "sentinel_values": [-999.0, -9999.0, 9999.0]
+  "sentinel_values": [-999.0, -9999.0, 9999.0],
+  "chamber_min_samples": 4,
+  "neighbor_borrow_strength": 4.0,
+  "neighbor_divergence_threshold": 0.12
 }

@@ -1,6 +1,6 @@
 """Data contracts and errors for the CDQ policy WAL ledger."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class OptimisticLockError(RuntimeError):
@@ -17,6 +17,35 @@ class PolicyNotFoundError(LookupError):
 
 class StalePolicyVersionError(RuntimeError):
     """Raised when an operation references an inactive or rolled-back policy version."""
+
+
+@dataclass(frozen=True)
+class ChamberState:
+    """Persistent per-chamber regression offset and cumulative sample statistics."""
+
+    chamber_id: str
+    offset: float = 0.0
+    cum_samples: int = 0
+    cum_weight: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize chamber state for JSON payloads."""
+        return {
+            "chamber_id": self.chamber_id,
+            "offset": self.offset,
+            "cum_samples": self.cum_samples,
+            "cum_weight": self.cum_weight,
+        }
+
+    @staticmethod
+    def from_dict(chamber_id: str, raw: dict[str, object]) -> "ChamberState":
+        """Rebuild a ChamberState from its JSON mapping."""
+        return ChamberState(
+            chamber_id=chamber_id,
+            offset=float(raw.get("offset", 0.0)),
+            cum_samples=int(raw.get("cum_samples", 0)),
+            cum_weight=float(raw.get("cum_weight", 0.0)),
+        )
 
 
 @dataclass(frozen=True)
@@ -37,6 +66,9 @@ class PolicySnapshot:
     chamber_spike_threshold: float
     sentinel_values: tuple[float, ...]
     is_active: bool = True
+    chamber_min_samples: int = 4
+    neighbor_borrow_strength: float = 4.0
+    neighbor_divergence_threshold: float = 0.12
 
     def to_dict(self) -> dict[str, object]:
         """Serialize policy fields for JSON payloads."""
@@ -55,6 +87,9 @@ class PolicySnapshot:
             "chamber_spike_threshold": self.chamber_spike_threshold,
             "sentinel_values": list(self.sentinel_values),
             "is_active": self.is_active,
+            "chamber_min_samples": self.chamber_min_samples,
+            "neighbor_borrow_strength": self.neighbor_borrow_strength,
+            "neighbor_divergence_threshold": self.neighbor_divergence_threshold,
         }
 
 
@@ -68,6 +103,8 @@ class CheckpointState:
     weights: tuple[float, ...]
     bias: float
     lock_version: int
+    chambers: dict[str, ChamberState] = field(default_factory=dict)
+    deferred_chambers: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Serialize checkpoint state for JSON payloads."""
@@ -78,6 +115,8 @@ class CheckpointState:
             "weights": list(self.weights),
             "bias": self.bias,
             "lock_version": self.lock_version,
+            "chambers": {cid: state.to_dict() for cid, state in sorted(self.chambers.items())},
+            "deferred_chambers": list(self.deferred_chambers),
         }
 
 
@@ -95,6 +134,7 @@ class BatchReceipt:
     mean_loss: float
     quarantined_chambers: tuple[str, ...]
     idempotent_replay: bool = False
+    deferred_chambers: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Serialize receipt fields for JSON responses."""
@@ -109,6 +149,7 @@ class BatchReceipt:
             "mean_loss": self.mean_loss,
             "quarantined_chambers": list(self.quarantined_chambers),
             "idempotent_replay": self.idempotent_replay,
+            "deferred_chambers": list(self.deferred_chambers),
         }
 
 

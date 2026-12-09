@@ -24,6 +24,14 @@
 - `feature_means` (`tuple[float, ...]`) / `feature_scales` (`tuple[float, ...]`): 5 维特征均值与尺度
 - `huber_delta` (`float`): Huber 阈值
 - `base_lr` (`float`) / `lr_decay` (`float`) / `max_grad_norm` (`float`): 步长调度与梯度裁剪上限
+- `chamber_min_samples` (`int`, 默认 `4`): 炉室自有数据更新的最小有效样本数，低于此值进入借邻炉判定
+- `neighbor_borrow_strength` (`float`, 默认 `4.0`): 借邻炉收缩伪计数 λ，越大缺样炉室偏置越贴近全 fleet 模型
+- `neighbor_divergence_threshold` (`float`, 默认 `0.12`): 缺样炉室与 fleet 参考残差发散上限，超限则暂缓更新
+
+### 1.3 炉室状态 (`ChamberState`) 与检查点
+- `ChamberState`: `chamber_id`、`offset`（炉室偏置，叠加在全局 `bias` 上）、`cum_samples`、`cum_weight`
+- `CheckpointState` 在全局 `weights`/`bias` 之外同行持久化 `chambers`（炉室参数映射）与 `deferred_chambers`（暂缓炉室，按字典序），二者与参数在同一事务内提交，状态接口一次读出
+- 批次提交状态取值：`COMMITTED` / `QUARANTINE_PARTIAL` / `DEFERRED`（全无可更新炉室时仅推进暂缓集，参数与步号不变）；回滚会将 `DEFERRED` 一并隔离
 
 ## 2. CLI 子命令契约
 
@@ -42,8 +50,8 @@
 |---|---|---|
 | `GET /healthz` | 健康探针 | `status`, `active_policy_version`, `step_index` |
 | `GET /routes` | 路由清单 | `routes` (列表) |
-| `GET /api/v1/cdq/state` | 查询当前规程、回归权重与最新检查点 | `policy`, `checkpoint`, `committed_batches` |
-| `POST /api/v1/cdq/batches` | 提交一批干熄焦产汽观测进行归约与参数更新 | `status`, `batch_id`, `policy_version`, `step_index`, `weights`, `bias`, `quarantined_chambers` |
+| `GET /api/v1/cdq/state` | 查询当前规程、回归权重、各炉室偏置与最新检查点（生效参数与暂缓炉室同一快照返回） | `policy`, `checkpoint`（含 `chambers`、`deferred_chambers`）, `committed_batches` |
+| `POST /api/v1/cdq/batches` | 提交一批干熄焦产汽观测进行归约与参数更新（各干熄室经此现有入口按 `chamber_id` 报批；并发重试幂等，仅生效一次） | `status`（含 `DEFERRED`）, `batch_id`, `policy_version`, `step_index`, `weights`, `bias`, `quarantined_chambers`, `deferred_chambers`, `chamber_updates`, `chamber_divergences` |
 | `POST /api/v1/cdq/policies/rollback` | 按目标版本与乐观锁版本执行规程与检查点回滚 | `status`, `active_policy`, `checkpoint`, `isolated_batches` |
 | `GET /api/v1/cdq/audit` | 查询审计流水、回滚与隔离事件 | `events`, `batches` |
 | 其他路径 | 未知路由 | `404 Not Found` |

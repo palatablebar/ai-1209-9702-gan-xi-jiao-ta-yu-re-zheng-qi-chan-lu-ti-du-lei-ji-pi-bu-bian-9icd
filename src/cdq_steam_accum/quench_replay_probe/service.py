@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
+import threading
 import time
 import tracemalloc
 from typing import Sequence
 
 from cdq_steam_accum.boiler_tree_reduce.service import BoilerTreeReducer
-from cdq_steam_accum.cdq_policy_wal.contracts import PolicySnapshot, StalePolicyVersionError
+from cdq_steam_accum.cdq_policy_wal.contracts import (
+    ChamberState,
+    PolicySnapshot,
+    StalePolicyVersionError,
+)
 from cdq_steam_accum.cdq_policy_wal.service import CdqPolicyWalStore
 from cdq_steam_accum.coke_outlier_gate.service import CokeOutlierGate
 from cdq_steam_accum.flue_sentinel_clean.service import FlueSentinelCleaner
 from cdq_steam_accum.quench_replay_probe.contracts import (
     BenchReport,
+    ChamberModeOutcome,
+    ChamberParityReport,
     FaultCheckResult,
     ModeOutcome,
     ParityReport,
@@ -170,6 +178,143 @@ class QuenchReplayProbe:
             outcomes=outcomes,
         )
 
+    def _run_chamber_mode(
+        self,
+        mode: str,
+        chunks: Sequence[Sequence[QuenchObservation]],
+        full_cleaned,
+        policy: PolicySnapshot,
+        weights: tuple[float, ...],
+        bias: float,
+        chamber_states: dict[str, ChamberState],
+        step_index: int,
+        cutoff_seq: int,
+    ) -> ChamberModeOutcome:
+        offsets = {cid: state.offset for cid, state in chamber_states.items()}
+        acc = MicroBatchAccumulator(policy, self._reducer)
+        for idx, chunk in enumerate(chunks):
+            ingested = self._ingestor.ingest_records(
+                batch_id=f"{mode}-chunk-{idx}",
+                records=chunk,
+                policy_version=policy.version,
+                cutoff_window_seq=cutoff_seq,
+            )
+            cleaned = self._cleaner.clean_batch(ingested, policy)
+            reduced = self._reducer.reduce_batch(
+                cleaned, policy, weights, bias, chamber_offsets=offsets
+            )
+            acc.add_partial(reduced)
+        merged, merged_prop = acc.flush(
+            batch_id=f"{mode}-flush",
+            current_weights=weights,
+            current_bias=bias,
+            step_index=step_index,
+            scheduler=self._scheduler,
+        )
+        decision = self._gate.evaluate(
+            full_cleaned,
+            merged,
+            merged_prop,
+            policy,
+            weights,
+            bias,
+            step_index,
+            chamber_offsets=offsets,
+        )
+        final_prop = decision.final_proposal
+        updates = {}
+        if final_prop is not None and decision.final_reduction is not None:
+            updates = self._scheduler.compute_chamber_offsets(
+                decision.final_reduction, policy, chamber_states, decision.chamber_actions, step_index
+            )
+        return ChamberModeOutcome(
+            mode=mode,
+            action=decision.action,
+            quarantined=tuple(decision.quarantined_chambers),
+            deferred=tuple(decision.deferred_chambers),
+            chamber_actions=dict(decision.chamber_actions),
+            chamber_offsets={cid: u.next_offset for cid, u in updates.items()},
+            next_weights=final_prop.next_weights if final_prop is not None else weights,
+            next_bias=final_prop.next_bias if final_prop is not None else bias,
+        )
+
+    def run_chamber_decision_parity(
+        self,
+        observations: Sequence[QuenchObservation],
+        policy: PolicySnapshot,
+        weights: tuple[float, ...],
+        bias: float,
+        chamber_states: dict[str, ChamberState] | None = None,
+        step_index: int = 0,
+        micro_batch_size: int = 5,
+        shard_count: int = 3,
+        seed: int = 42,
+        tolerance: float = 1e-12,
+    ) -> ChamberParityReport:
+        """Verify chamber decisions and offsets are identical across batching modes."""
+        states = dict(chamber_states or {})
+        cutoff_seq = max((o.window_seq for o in observations), default=100)
+        full_ingested = self._ingestor.ingest_records(
+            batch_id="chamber-parity-full",
+            records=observations,
+            policy_version=policy.version,
+            cutoff_window_seq=cutoff_seq,
+        )
+        full_cleaned = self._cleaner.clean_batch(full_ingested, policy)
+
+        modes: list[tuple[str, list[list[QuenchObservation]]]] = []
+        modes.append(("full_batch", [list(observations)]))
+        modes.append(("per_item", [[obs] for obs in observations] if observations else [[]]))
+        mb_batches = self._ingestor.split_micro_batches(full_ingested, max(1, micro_batch_size))
+        modes.append(("micro_batch", [list(b.observations) for b in mb_batches]))
+        shuffled_obs = list(observations)
+        random.Random(seed).shuffle(shuffled_obs)
+        modes.append(("shuffled", [shuffled_obs]))
+        shard_batches = self._ingestor.partition_by_shard(full_ingested, max(1, shard_count))
+        modes.append(("sharded", [list(b.observations) for b in shard_batches]))
+
+        outcomes = tuple(
+            self._run_chamber_mode(
+                mode, chunks, full_cleaned, policy, weights, bias, states, step_index, cutoff_seq
+            )
+            for mode, chunks in modes
+        )
+        reference = outcomes[0]
+        decisions_match = all(
+            o.action == reference.action
+            and o.quarantined == reference.quarantined
+            and o.deferred == reference.deferred
+            and o.chamber_actions == reference.chamber_actions
+            for o in outcomes[1:]
+        )
+        max_o_diff = 0.0
+        max_w_diff = 0.0
+        max_b_diff = 0.0
+        for item in outcomes[1:]:
+            for cid in set(reference.chamber_offsets) | set(item.chamber_offsets):
+                max_o_diff = max(
+                    max_o_diff,
+                    abs(reference.chamber_offsets.get(cid, 0.0) - item.chamber_offsets.get(cid, 0.0)),
+                )
+            for w_a, w_b in zip(item.next_weights, reference.next_weights):
+                max_w_diff = max(max_w_diff, abs(w_a - w_b))
+            max_b_diff = max(max_b_diff, abs(item.next_bias - reference.next_bias))
+        passed = (
+            decisions_match
+            and max_o_diff <= tolerance
+            and max_w_diff <= tolerance
+            and max_b_diff <= tolerance
+        )
+        return ChamberParityReport(
+            all_passed=passed,
+            decisions_match=decisions_match,
+            tolerance=tolerance,
+            max_offset_diff=max_o_diff,
+            max_weight_diff=max_w_diff,
+            max_bias_diff=max_b_diff,
+            outcomes=outcomes,
+        )
+
     def run_linear_benchmark(self, items: int = 1500, batch_size: int = 50) -> BenchReport:
         """Profile throughput, P95 batch latency, and tracemalloc peak memory."""
         safe_items = max(10, items)
@@ -179,6 +324,7 @@ class QuenchReplayProbe:
             policy = store.get_active_policy()
             ckpt = store.get_checkpoint(policy.version)
             weights, bias, step_idx = ckpt.weights, ckpt.bias, ckpt.step_index
+            chamber_states: dict[str, ChamberState] = {}
             obs = generate_synthetic_observations(count=safe_items, include_padding=False)
             cutoff = max(o.window_seq for o in obs)
 
@@ -192,8 +338,31 @@ class QuenchReplayProbe:
                     f"bench-{start}", chunk, policy.version, cutoff_window_seq=cutoff
                 )
                 cln = self._cleaner.clean_batch(ing, policy)
-                red = self._reducer.reduce_batch(cln, policy, weights, bias)
+                offsets = {cid: st.offset for cid, st in chamber_states.items()}
+                red = self._reducer.reduce_batch(
+                    cln, policy, weights, bias, chamber_offsets=offsets
+                )
                 prop = self._scheduler.compute_step(red, policy, weights, bias, step_idx)
+                decision = self._gate.evaluate(
+                    cln, red, prop, policy, weights, bias, step_idx, chamber_offsets=offsets
+                )
+                if decision.final_proposal is not None and decision.final_reduction is not None:
+                    updates = self._scheduler.compute_chamber_offsets(
+                        decision.final_reduction,
+                        policy,
+                        chamber_states,
+                        decision.chamber_actions,
+                        step_idx,
+                    )
+                    for cid, update in updates.items():
+                        prev = chamber_states.get(cid, ChamberState(chamber_id=cid))
+                        chamber_states[cid] = ChamberState(
+                            chamber_id=cid,
+                            offset=update.next_offset,
+                            cum_samples=prev.cum_samples + update.active_count,
+                            cum_weight=prev.cum_weight + update.weight_sum,
+                        )
+                    prop = decision.final_proposal
                 weights, bias, step_idx = prop.next_weights, prop.next_bias, prop.next_step_index
                 batch_times_ms.append((time.perf_counter() - b0) * 1000.0)
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
@@ -352,6 +521,118 @@ class QuenchReplayProbe:
                     f"gate={decision.action}, wal_blocked={wal_blocked}",
                 )
             )
+
+            # 5. Sentinel storm: disconnected chamber defers while healthy chambers train
+            from cdq_steam_accum.coordinator import CdqPipelineCoordinator
+
+            coord = CdqPipelineCoordinator(":memory:")
+            try:
+                base = generate_synthetic_observations(count=24, include_padding=False)
+                storm: list[QuenchObservation] = []
+                for o in base:
+                    if o.chamber_id == "CDQ-2":
+                        storm.append(
+                            QuenchObservation(
+                                o.record_id, o.shift_id, o.chamber_id, o.window_seq, o.event_ts,
+                                o.red_coke_temp_c, o.circ_gas_flow_knm3h, -999.0,
+                                o.inlet_gas_temp_c, o.coke_flow_tph, o.steam_yield_t_per_t,
+                            )
+                        )
+                    else:
+                        storm.append(o)
+                for extra in range(60):
+                    storm.append(
+                        QuenchObservation(
+                            f"CDQ-SENT-{extra:03d}", "SHIFT-B", "CDQ-2", 3 + extra // 20,
+                            180.0 + extra, 995.0, 200.0, -999.0, 140.0, 150.0, 0.54,
+                        )
+                    )
+                storm_res = coord.process_batch("storm-b1", storm, cutoff_window_seq=50)
+                storm_state = coord.get_state()
+                storm_ok = (
+                    storm_res["status"] in {"COMMITTED", "QUARANTINE_PARTIAL"}
+                    and storm_res["active_count"] == 16
+                    and "CDQ-2" in storm_res["deferred_chambers"]
+                    and "CDQ-2" in storm_state["checkpoint"]["deferred_chambers"]
+                    and storm_state["checkpoint"]["step_index"] == 1
+                )
+                results.append(
+                    FaultCheckResult(
+                        "sentinel_storm_healthy_chambers_continue",
+                        storm_ok,
+                        f"status={storm_res['status']}, active={storm_res['active_count']}, "
+                        f"deferred={storm_res['deferred_chambers']}",
+                    )
+                )
+
+                # 6. Deficient chamber borrow vs divergent defer (system-gated update)
+                def _rec(rid: str, chamber: str, seq: int, yield_val: float) -> QuenchObservation:
+                    return QuenchObservation(
+                        rid, "SHIFT-A", chamber, seq, float(seq * 60),
+                        995.0, 200.0, 880.0, 140.0, 150.0, yield_val,
+                    )
+
+                borrow_obs = [_rec(f"W-{i}", "CDQ-1", 1 + i // 3, 0.54 + 0.001 * (i % 3)) for i in range(6)]
+                borrow_obs += [_rec("B-1", "CDQ-2", 2, 0.555), _rec("B-2", "CDQ-2", 2, 0.565)]
+                borrow_obs += [_rec("D-1", "CDQ-3", 3, 0.84), _rec("D-2", "CDQ-3", 3, 0.86)]
+                borrow_res = coord.process_batch("borrow-b2", borrow_obs, cutoff_window_seq=50)
+                updates = {u["chamber_id"]: u for u in borrow_res["chamber_updates"]}
+                cdq2 = updates.get("CDQ-2", {})
+                borrow_ok = (
+                    borrow_res["status"] in {"COMMITTED", "QUARANTINE_PARTIAL"}
+                    and cdq2.get("action") == "borrow"
+                    and abs(cdq2.get("next_offset", 0.0)) > 1e-9
+                    and "CDQ-3" in borrow_res["deferred_chambers"]
+                    and "CDQ-3" not in updates
+                )
+                results.append(
+                    FaultCheckResult(
+                        "deficient_chamber_borrow_and_divergent_defer",
+                        borrow_ok,
+                        f"CDQ-2={cdq2.get('action')}, CDQ-3_deferred={'CDQ-3' in borrow_res['deferred_chambers']}",
+                    )
+                )
+
+                # 7. Concurrent retries of one batch take effect exactly once
+                conc_coord = CdqPipelineCoordinator(":memory:")
+                try:
+                    conc_obs = generate_synthetic_observations(count=18, include_padding=False)
+                    conc_results: list[dict] = []
+                    conc_lock = threading.Lock()
+
+                    def _fire() -> None:
+                        res = conc_coord.process_batch(
+                            "conc-b3", conc_obs, idempotency_key="conc-k3", cutoff_window_seq=50
+                        )
+                        with conc_lock:
+                            conc_results.append(res)
+
+                    threads = [threading.Thread(target=_fire) for _ in range(8)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join()
+                    non_replays = [r for r in conc_results if not r["idempotent_replay"]]
+                    conc_state = conc_coord.get_state()
+                    conc_ok = (
+                        len(conc_results) == 8
+                        and len(non_replays) == 1
+                        and all(r["step_index"] == 1 for r in conc_results)
+                        and len({json.dumps(r["weights"]) for r in conc_results}) == 1
+                        and conc_state["checkpoint"]["step_index"] == 1
+                    )
+                    results.append(
+                        FaultCheckResult(
+                            "concurrent_retry_single_effect",
+                            conc_ok,
+                            f"responses={len(conc_results)}, commits={len(non_replays)}, "
+                            f"step={conc_state['checkpoint']['step_index']}",
+                        )
+                    )
+                finally:
+                    conc_coord.close()
+            finally:
+                coord.close()
         finally:
             store.close()
         return results

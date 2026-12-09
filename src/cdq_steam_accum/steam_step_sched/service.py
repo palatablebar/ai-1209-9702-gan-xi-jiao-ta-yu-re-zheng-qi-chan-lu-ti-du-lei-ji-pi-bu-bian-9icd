@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 
 from cdq_steam_accum.boiler_tree_reduce.contracts import ReducedGradient
-from cdq_steam_accum.boiler_tree_reduce.service import BoilerTreeReducer
-from cdq_steam_accum.cdq_policy_wal.contracts import PolicySnapshot
+from cdq_steam_accum.boiler_tree_reduce.service import BoilerTreeReducer, dd_finalize
+from cdq_steam_accum.cdq_policy_wal.contracts import ChamberState, PolicySnapshot
 from cdq_steam_accum.steam_step_sched.contracts import (
+    ChamberOffsetProposal,
     SchedulePolicyMismatchError,
     StepProposal,
 )
@@ -104,6 +105,61 @@ class SteamStepScheduler:
             active_count=reduced.active_count,
             weight_sum=reduced.weight_sum,
         )
+
+    def compute_chamber_offsets(
+        self,
+        reduced: ReducedGradient,
+        policy: PolicySnapshot,
+        chamber_states: dict[str, ChamberState],
+        chamber_actions: dict[str, str],
+        step_index: int,
+    ) -> dict[str, ChamberOffsetProposal]:
+        """Compute per-chamber bias-offset updates from the canonical chamber accumulators.
+
+        Chambers marked "own" update from their samples alone; chambers marked
+        "borrow" blend their samples with a shrinkage pull toward the fleet model
+        (offset 0) using the policy's neighbor_borrow_strength pseudo-count.
+        """
+        if reduced.policy_version != policy.version or reduced.policy_checksum != policy.checksum:
+            raise SchedulePolicyMismatchError(
+                f"ReducedGradient policy '{reduced.policy_version}' ({reduced.policy_checksum}) "
+                f"does not match active policy '{policy.version}' ({policy.checksum})."
+            )
+        lr = self.effective_lr(policy, step_index)
+        borrow_strength = max(0.0, policy.neighbor_borrow_strength)
+        updates: dict[str, ChamberOffsetProposal] = {}
+        for chamber_id in sorted(chamber_actions):
+            action = chamber_actions[chamber_id]
+            if action not in {"own", "borrow"}:
+                continue
+            acc = reduced.chamber_accumulators.get(chamber_id)
+            if acc is None or acc.active_count <= 0:
+                continue
+            weight_sum = dd_finalize(acc.weight_hi, acc.weight_lo)
+            if weight_sum <= 0.0:
+                continue
+            grad_b_sum = dd_finalize(acc.grad_b_hi, acc.grad_b_lo)
+            prev_state = chamber_states.get(chamber_id)
+            prev_offset = prev_state.offset if prev_state is not None else 0.0
+            if action == "borrow" and borrow_strength > 0.0:
+                mean_grad = (grad_b_sum + borrow_strength * prev_offset) / (weight_sum + borrow_strength)
+            else:
+                mean_grad = grad_b_sum / weight_sum
+            if not math.isfinite(mean_grad):
+                mean_grad = 0.0
+            if policy.max_grad_norm > 0.0 and abs(mean_grad) > policy.max_grad_norm:
+                mean_grad = math.copysign(policy.max_grad_norm, mean_grad)
+            next_offset = prev_offset - lr * mean_grad
+            updates[chamber_id] = ChamberOffsetProposal(
+                chamber_id=chamber_id,
+                action=action,
+                prev_offset=prev_offset,
+                next_offset=next_offset,
+                active_count=acc.active_count,
+                weight_sum=weight_sum,
+                applied_lr=lr,
+            )
+        return updates
 
 
 class MicroBatchAccumulator:

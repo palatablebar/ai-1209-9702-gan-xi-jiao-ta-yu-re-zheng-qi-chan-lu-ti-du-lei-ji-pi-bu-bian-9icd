@@ -1,6 +1,6 @@
 """Data contracts for CDQ parity verification, benchmarking, and fault replay."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,55 @@ class ParityReport:
                     "next_bias": o.next_bias,
                     "mean_loss": o.mean_loss,
                     "grad_norm": o.grad_norm,
+                }
+                for o in self.outcomes
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class ChamberModeOutcome:
+    """Per-mode chamber gating and offset outcome for decision parity checks."""
+
+    mode: str
+    action: str
+    quarantined: tuple[str, ...]
+    deferred: tuple[str, ...]
+    chamber_actions: dict[str, str] = field(default_factory=dict)
+    chamber_offsets: dict[str, float] = field(default_factory=dict)
+    next_weights: tuple[float, ...] = ()
+    next_bias: float = 0.0
+
+
+@dataclass(frozen=True)
+class ChamberParityReport:
+    """Five-mode equivalence report for chamber decisions and per-chamber parameters."""
+
+    all_passed: bool
+    decisions_match: bool
+    tolerance: float
+    max_offset_diff: float
+    max_weight_diff: float
+    max_bias_diff: float
+    outcomes: tuple[ChamberModeOutcome, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize chamber parity metrics for JSON output."""
+        return {
+            "all_passed": self.all_passed,
+            "decisions_match": self.decisions_match,
+            "tolerance": self.tolerance,
+            "max_offset_diff": self.max_offset_diff,
+            "max_weight_diff": self.max_weight_diff,
+            "max_bias_diff": self.max_bias_diff,
+            "modes": [
+                {
+                    "mode": o.mode,
+                    "action": o.action,
+                    "quarantined": list(o.quarantined),
+                    "deferred": list(o.deferred),
+                    "chamber_actions": dict(o.chamber_actions),
+                    "chamber_offsets": dict(o.chamber_offsets),
                 }
                 for o in self.outcomes
             ],
